@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <!--
+    If you are serving your web app in a path other than the root, change the
+    href value below to reflect the base path you are serving from.
+
+    The path provided below has to start and end with a slash "/" in order for
+    it to work correctly.
+
+    For more details:
+    * https://developer.mozilla.org/en-US/docs/Web/HTML/Element/base
+
+    This is a placeholder for base href that will be replaced by the value of
+    the `--base-href` argument provided to `flutter build`.
+  -->
+  <base href="/dy-web-pages/">
+
+  <meta charset="UTF-8">
+  <meta content="IE=Edge" http-equiv="X-UA-Compatible">
+  <meta name="description" content="Daily You Web — 完全离线的私人日记，数据只保存在本机浏览器。">
+  <meta name="theme-color" content="#6750A4">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'">
+
+  <!--
+    Uncomment the tag below to lay the app out underneath the parts of the
+    screen that the device obstructs, such as a display cutout, the rounded
+    corners of the screen, or a home indicator.
+
+    Without it, the browser keeps the app clear of them, and `SafeArea` and
+    `MediaQuery.paddingOf` report no padding. With it, the app covers the whole
+    screen, and it is up to the app to keep its own content out of the way,
+    which is what `SafeArea` is for.
+  -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+
+  <!-- iOS meta tags & icons -->
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="Daily You">
+  <link rel="apple-touch-icon" href="icons/Icon-192.png">
+
+  <!-- Favicon -->
+  <link rel="icon" type="image/png" href="favicon.png"/>
+
+  <title>Daily You Web</title>
+  <link rel="manifest" href="manifest.json">
+  <script>
+    // Stage 2B: OPFS single-writer web lock bridge.
+    // Web Locks are exclusive; acquire resolves only after the callback is
+    // entered, and the lock is held until the matching release call.
+    (function () {
+      var resolvers = Object.create(null);
+      var seq = 0;
+      window.dyOpfsLockAcquire = function (name, timeoutMs) {
+        if (!navigator.locks || !navigator.locks.request) {
+          return Promise.reject(new Error('WEB_LOCKS_UNAVAILABLE'));
+        }
+        return new Promise(function (resolve, reject) {
+          var controller = new AbortController();
+          var timer = setTimeout(function () {
+            try { controller.abort(); } catch (e) {}
+            reject(new Error('WEB_LOCK_TIMEOUT'));
+          }, timeoutMs || 10000);
+          navigator.locks.request(String(name), {
+            mode: 'exclusive',
+            signal: controller.signal
+          }, function (lock) {
+            clearTimeout(timer);
+            var token = 'dy-opfs-lock-' + (++seq) + '-' + Date.now();
+            resolve(token);
+            return new Promise(function (done) { resolvers[token] = done; });
+          }).catch(function (e) {
+            clearTimeout(timer);
+            reject(e);
+          });
+        });
+      };
+      window.dyOpfsLockRelease = function (token) {
+        var done = resolvers[token];
+        if (!done) return 'NO_SUCH_LOCK';
+        delete resolvers[token];
+        done();
+        return 'RELEASED';
+      };
+    })();
+
+    // Stage 2C/2D: local attachment blobs in IndexedDB. Data never leaves the
+    // device; keys are logical names such as Images/<file name>.
+    (function () {
+      var DB_NAME = 'daily_you_web_attachments';
+      var STORE = 'files';
+      var objectUrls = Object.create(null);
+
+      function bytesToB64(bytes) {
+        var s = '';
+        for (var i = 0; i < bytes.length; i += 32768) {
+          s += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+        }
+        return btoa(s);
+      }
+      function b64ToBytes(b64) {
+        var s = atob(b64 || '');
+        var out = new Uint8Array(s.length);
+        for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+        return out;
+      }
+      function openDb() {
+        return new Promise(function (resolve, reject) {
+          var req = indexedDB.open(DB_NAME, 1);
+          req.onupgradeneeded = function () {
+            var db = req.result;
+            if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+          };
+          req.onsuccess = function () { resolve(req.result); };
+          req.onerror = function () { reject(req.error); };
+        });
+      }
+      function mimeFor(name) {
+        var lower = String(name).toLowerCase();
+        if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+        if (lower.endsWith('.png')) return 'image/png';
+        if (lower.endsWith('.webp')) return 'image/webp';
+        if (lower.endsWith('.gif')) return 'image/gif';
+        if (lower.endsWith('.m4a') || lower.endsWith('.aac')) return 'audio/mp4';
+        if (lower.endsWith('.mp3')) return 'audio/mpeg';
+        if (lower.endsWith('.wav')) return 'audio/wav';
+        if (lower.endsWith('.mp4')) return 'video/mp4';
+        if (lower.endsWith('.webm')) return 'video/webm';
+        return 'application/octet-stream';
+      }
+
+      window.dyBlobPut = function (key, b64, modified) {
+        return openDb().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            var tx = db.transaction(STORE, 'readwrite');
+            tx.objectStore(STORE).put({
+              bytes: b64ToBytes(b64),
+              modified: Number(modified) || Date.now()
+            }, String(key));
+            tx.oncomplete = function () { db.close(); resolve('OK'); };
+            tx.onerror = function () { db.close(); reject(tx.error); };
+          });
+        });
+      };
+
+      window.dyBlobCreateNew = function (key, b64, modified) {
+        return openDb().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            var tx = db.transaction(STORE, 'readwrite');
+            var store = tx.objectStore(STORE);
+            var existing = store.get(String(key));
+            var created = false;
+            existing.onsuccess = function () {
+              if (existing.result) return;
+              created = true;
+              store.put({
+                bytes: b64ToBytes(b64),
+                modified: Number(modified) || Date.now()
+              }, String(key));
+            };
+            tx.oncomplete = function () {
+              db.close();
+              resolve(created ? 'CREATED' : 'ALREADY_EXISTS');
+            };
+            tx.onerror = function () { db.close(); reject(tx.error); };
+          });
+        });
+      };
+
+      window.dyBlobGet = function (key) {
+        return openDb().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            var tx = db.transaction(STORE, 'readonly');
+            var req = tx.objectStore(STORE).get(String(key));
+            req.onsuccess = function () {
+              var record = req.result;
+              db.close();
+              resolve(record ? bytesToB64(new Uint8Array(record.bytes)) : '');
+            };
+            req.onerror = function () { db.close(); reject(req.error); };
+          });
+        });
+      };
+
+      window.dyBlobMeta = function (key) {
+        return openDb().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            var tx = db.transaction(STORE, 'readonly');
+            var req = tx.objectStore(STORE).get(String(key));
+            req.onsuccess = function () {
+              var record = req.result;
+              db.close();
+              resolve(JSON.stringify(record ? {
+                size: record.bytes.length,
+                modified: record.modified
+              } : null));
+            };
+            req.onerror = function () { db.close(); reject(req.error); };
+          });
+        });
+      };
+
+      window.dyBlobList = function (prefix) {
+        return openDb().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            var tx = db.transaction(STORE, 'readonly');
+            var req = tx.objectStore(STORE).openCursor();
+            var items = [];
+            var p = String(prefix || '');
+            req.onsuccess = function () {
+              var cursor = req.result;
+              if (!cursor) {
+                db.close();
+                resolve(JSON.stringify(items));
+                return;
+              }
+              var key = String(cursor.key);
+              if (key.indexOf(p) === 0) {
+                items.push({
+                  name: key.substring(p.length),
+                  size: cursor.value.bytes.length,
+                  modified: cursor.value.modified
+                });
+              }
+              cursor.continue();
+            };
+            req.onerror = function () { db.close(); reject(req.error); };
+          });
+        });
+      };
+
+      window.dyBlobDelete = function (key) {
+        return openDb().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            var tx = db.transaction(STORE, 'readwrite');
+            var store = tx.objectStore(STORE);
+            var existing = store.get(String(key));
+            var removed = false;
+            existing.onsuccess = function () {
+              removed = !!existing.result;
+              if (removed) store.delete(String(key));
+            };
+            tx.oncomplete = function () { db.close(); resolve(removed ? 'DELETED' : 'MISSING'); };
+            tx.onerror = function () { db.close(); reject(tx.error); };
+          });
+        });
+      };
+
+      window.dyBlobObjectUrl = function (key) {
+        return openDb().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            var tx = db.transaction(STORE, 'readonly');
+            var req = tx.objectStore(STORE).get(String(key));
+            req.onsuccess = function () {
+              var record = req.result;
+              db.close();
+              if (!record) { resolve(''); return; }
+              if (objectUrls[key]) URL.revokeObjectURL(objectUrls[key]);
+              var blob = new Blob([new Uint8Array(record.bytes)], { type: mimeFor(key) });
+              objectUrls[key] = URL.createObjectURL(blob);
+              resolve(objectUrls[key]);
+            };
+            req.onerror = function () { db.close(); reject(req.error); };
+          });
+        });
+      };
+
+      window.dyBlobRevokeObjectUrl = function (key) {
+        var url = objectUrls[key];
+        if (url) {
+          URL.revokeObjectURL(url);
+          delete objectUrls[key];
+          return 'REVOKED';
+        }
+        return 'NO_URL';
+      };
+    })();
+
+    // Generate a video thumbnail from a local object URL using canvas.
+    window.dyVideoThumbnail = function (url, width, height) {
+      return new Promise(function (resolve, reject) {
+        var video = document.createElement('video');
+        video.preload = 'metadata';
+        video.muted = true;
+        video.playsInline = true;
+        video.src = String(url);
+        var done = false;
+        function finish(value) {
+          if (done) return;
+          done = true;
+          try { video.removeAttribute('src'); video.load(); } catch (e) {}
+          resolve(value);
+        }
+        video.onloadeddata = function () {
+          try {
+            var w = video.videoWidth || Number(width) || 480;
+            var h = video.videoHeight || Number(height) || 480;
+            var scale = Math.max(Number(width) / w, Number(height) / h);
+            var canvas = document.createElement('canvas');
+            canvas.width = Number(width) || 480;
+            canvas.height = Number(height) || 480;
+            var ctx = canvas.getContext('2d');
+            ctx.drawImage(video, 0, 0, w * scale, h * scale,
+              (canvas.width - w * scale) / 2,
+              (canvas.height - h * scale) / 2,
+              w * scale, h * scale);
+            var dataUrl = canvas.toDataURL('image/jpeg', 0.75);
+            finish(dataUrl.substring(dataUrl.indexOf(',') + 1));
+          } catch (e) {
+            finish('');
+          }
+        };
+        video.onerror = function () { finish(''); };
+      });
+    };
+
+    window.dyDownloadBytes = function (name, b64, mime) {
+      var s = atob(b64 || '');
+      var bytes = new Uint8Array(s.length);
+      for (var i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+      var blob = new Blob([bytes], { type: mime || 'application/octet-stream' });
+      var url = URL.createObjectURL(blob);
+      var anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = String(name);
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      return 'OK';
+    };
+  </script>
+</head>
+<body>
+  <pre id="dy-boot-error" style="display:none;position:fixed;left:12px;top:12px;right:12px;z-index:99999;max-height:60vh;overflow:auto;white-space:pre-wrap;padding:12px;border-radius:8px;background:#fff3f3;color:#8b0000;border:1px solid #ffc7c7;font:12px/1.4 monospace"></pre>
+  <script>
+    (function () {
+      var panel = document.getElementById('dy-boot-error');
+      function show(message) {
+        if (!panel) return;
+        panel.style.display = 'block';
+        panel.textContent = (panel.textContent ? panel.textContent + '\n\n' : '') + message;
+      }
+      window.addEventListener('error', function (event) {
+        var detail = event.error
+          ? ((event.error.message ? event.error.message + '\n' : '') +
+             (event.error.stack || ''))
+          : '';
+        show('启动错误: ' + (detail || event.message || 'unknown error') +
+          (event.filename ? '\n位置: ' + event.filename + ':' + event.lineno : ''));
+      });
+      window.addEventListener('unhandledrejection', function (event) {
+        var reason = event.reason;
+        show('未处理的异步错误: ' + (reason && reason.message ? reason.message : String(reason)));
+      });
+    })();
+  </script>
+  <!--
+    You can customize the "flutter_bootstrap.js" script.
+    This is useful to provide a custom configuration to the Flutter loader
+    or to give the user feedback during the initialization process.
+
+    For more details:
+    * https://docs.flutter.dev/platform-integration/web/initialization
+  -->
+  <script src="flutter_bootstrap.js" async></script>
+  <script>
+    // Register the app-owned offline worker after Flutter's loader has run.
+    // Flutter's deprecated auto worker unregisters itself; remove it first so
+    // it cannot unregister this registration.
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.getRegistrations().then(function (registrations) {
+          var stale = registrations.filter(function (registration) {
+            var active = registration.active;
+            return active && active.scriptURL.indexOf('flutter_service_worker.js') !== -1;
+          });
+          return Promise.all(stale.map(function (registration) {
+            return registration.unregister();
+          }));
+        }).catch(function () {
+          return null;
+        }).then(function () {
+          return navigator.serviceWorker.register('dy_service_worker.js', { scope: './' });
+        }).catch(function (error) {
+          console.warn('Offline worker registration failed', error);
+        });
+      });
+    }
+  </script>
+</body>
+</html>
